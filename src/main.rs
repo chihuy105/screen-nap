@@ -1,10 +1,12 @@
+mod backlight;
 mod config;
 mod icon;
 mod idle;
 mod login;
 
+use backlight::{Dimmer, Step};
 use config::Config;
-use idle::{Tick, Watcher};
+use idle::{Response, Tick, Watcher};
 use std::fs::{self, File, TryLockError};
 use std::process::exit;
 use std::time::{Duration, Instant};
@@ -17,6 +19,8 @@ use tray_icon::menu::{
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const TICK: Duration = Duration::from_secs(5);
+const DIM_TICK: Duration = Duration::from_secs(1);
+const CANNOT_DIM: &str = "cannot dim this display";
 const BLOCKER_TTL_SECS: f64 = 30.0;
 const PRESET_MINUTES: [u32; 6] = [1, 2, 5, 10, 15, 30];
 const ID_ENABLED: &str = "enabled";
@@ -40,6 +44,7 @@ struct Ui {
 struct App {
     config: Config,
     watcher: Watcher,
+    dimmer: Dimmer,
     ui: Ui,
     _tray: TrayIcon,
     started: Instant,
@@ -103,9 +108,10 @@ impl App {
             .build()
             .map_err(|e| e.to_string())?;
 
-        let app = Self {
+        let mut app = Self {
             config,
             watcher: Watcher::new(),
+            dimmer: Dimmer::default(),
             ui: Ui {
                 status,
                 enabled,
@@ -118,13 +124,15 @@ impl App {
             kept_on: Vec::new(),
             error: None,
         };
-        app.refresh_status();
+        app.restore_saved();
         Ok(app)
     }
 
     fn refresh_status(&self) {
         let text = if let Some(error) = &self.error {
             format!("Error: {error}")
+        } else if self.is_dimmed() {
+            "Screen dimmed during remote session".to_string()
         } else if !self.config.enabled {
             "Paused".to_string()
         } else if !self.kept_on.is_empty() {
@@ -158,35 +166,110 @@ impl App {
 
     fn on_tick(&mut self) {
         let now = self.started.elapsed().as_secs_f64();
+        let idle = idle::idle_seconds();
+        let asleep = idle::display_asleep();
+        if !asleep {
+            self.step_dim(now, idle);
+        }
         let threshold = f64::from(self.config.minutes) * 60.0;
-        let tick = self.watcher.tick(
-            now,
-            idle::idle_seconds(),
-            idle::display_asleep(),
-            self.config.enabled,
-            threshold,
-        );
+        let tick = self
+            .watcher
+            .tick(now, idle, asleep, self.config.enabled, threshold);
         match tick {
             Tick::Idle => self.kept_on.clear(),
             Tick::Due => {
-                let ignore = self.config.ignore.clone();
-                let holding: Vec<String> = self
-                    .blockers(now)
-                    .iter()
-                    .filter(|name| !ignore.contains(name))
-                    .cloned()
-                    .collect();
-                if holding.is_empty() {
-                    self.kept_on.clear();
-                    let result = idle::sleep_display_now();
-                    self.watcher.mark_fired();
-                    self.record(result);
-                } else {
-                    self.kept_on = holding;
+                let holders = self.blockers(now).to_vec();
+                match idle::respond_when_due(&holders, &self.config.ignore) {
+                    Response::Blocked(names) => self.kept_on = names,
+                    Response::Dim => {
+                        self.kept_on.clear();
+                        let result = self.dim(now, idle);
+                        self.watcher.mark_fired();
+                        self.record(result);
+                    }
+                    Response::Sleep => {
+                        self.kept_on.clear();
+                        let result = idle::sleep_display_now();
+                        self.watcher.mark_fired();
+                        self.record(result);
+                    }
                 }
             }
         }
         self.refresh_status();
+    }
+
+    fn dim(&mut self, now: f64, idle: f64) -> Result<(), String> {
+        let current = backlight::get()
+            .filter(|_| backlight::can_change())
+            .ok_or(CANNOT_DIM)?;
+        let was_dimmed = self.dimmer.is_dimmed();
+        let from = self.dimmer.start(now, idle, current);
+        self.config.dimmed_from = Some(from);
+        config::save(&self.config).map_err(|e| e.to_string())?;
+        if backlight::set(0.0).is_err() {
+            if !was_dimmed {
+                self.dimmer.clear();
+                self.config.dimmed_from = None;
+                let _ = config::save(&self.config);
+            }
+            return Err(CANNOT_DIM.into());
+        }
+        Ok(())
+    }
+
+    fn step_dim(&mut self, now: f64, idle: f64) {
+        let brightness = backlight::get().unwrap_or(0.0);
+        match self.dimmer.step(now, idle, brightness) {
+            Step::Hold => {}
+            Step::Redim => {
+                let result = backlight::set(0.0);
+                self.record(result);
+            }
+            Step::Restore(value) => self.restore(value),
+        }
+    }
+
+    fn restore(&mut self, value: f32) {
+        match backlight::set(value) {
+            Ok(()) => {
+                self.dimmer.clear();
+                self.config.dimmed_from = None;
+                self.persist();
+            }
+            Err(e) => self.record(Err(e)),
+        }
+    }
+
+    fn restore_saved(&mut self) {
+        if let Some(from) = self.config.dimmed_from {
+            self.restore(backlight::restore_target(from));
+        }
+        self.refresh_status();
+    }
+
+    fn restore_before_quit(&mut self) {
+        if let Some(value) = self.dimmer.restore_value() {
+            self.restore(value);
+        }
+    }
+
+    fn is_dimmed(&self) -> bool {
+        self.dimmer.is_dimmed()
+    }
+
+    fn tick_interval(&self) -> Duration {
+        if self.is_dimmed() { DIM_TICK } else { TICK }
+    }
+
+    fn sleep_or_dim_now(&mut self) {
+        let now = self.started.elapsed().as_secs_f64();
+        let holders = idle::display_blockers();
+        let result = match idle::respond_manually(&holders, &self.config.ignore) {
+            Response::Dim => self.dim(now, idle::idle_seconds()),
+            _ => idle::sleep_display_now(),
+        };
+        self.record(result);
     }
 
     fn on_menu(&mut self, id: &str) {
@@ -196,7 +279,7 @@ impl App {
                 self.ui.enabled.set_checked(self.config.enabled);
                 self.persist();
             }
-            ID_NOW => self.record(idle::sleep_display_now()),
+            ID_NOW => self.sleep_or_dim_now(),
             ID_LOGIN => self.toggle_login(),
             _ => {
                 if let Some(minutes) = id
@@ -273,7 +356,6 @@ fn main() {
     let mut next_tick = Instant::now() + TICK;
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(next_tick);
         match event {
             Event::NewEvents(StartCause::Init) => match App::new(config::load()) {
                 Ok(created) => app = Some(created),
@@ -285,15 +367,22 @@ fn main() {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if let Some(app) = app.as_mut() {
                     app.on_tick();
+                    next_tick = Instant::now() + app.tick_interval();
                 }
-                next_tick = Instant::now() + TICK;
-                *control_flow = ControlFlow::WaitUntil(next_tick);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == ID_QUIT {
+                    if let Some(app) = app.as_mut() {
+                        app.restore_before_quit();
+                    }
                     *control_flow = ControlFlow::Exit;
-                } else if let Some(app) = app.as_mut() {
+                    return;
+                }
+                if let Some(app) = app.as_mut() {
                     app.on_menu(event.id.as_ref());
+                    if app.is_dimmed() {
+                        next_tick = next_tick.min(Instant::now() + DIM_TICK);
+                    }
                 }
             }
             Event::UserEvent(UserEvent::TrayClick) => {
@@ -303,5 +392,6 @@ fn main() {
             }
             _ => {}
         }
+        *control_flow = ControlFlow::WaitUntil(next_tick);
     });
 }

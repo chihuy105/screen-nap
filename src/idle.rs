@@ -19,8 +19,12 @@ pub fn idle_seconds() -> f64 {
     unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) }
 }
 
+pub fn main_display_id() -> u32 {
+    unsafe { CGMainDisplayID() }
+}
+
 pub fn display_asleep() -> bool {
-    unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+    unsafe { CGDisplayIsAsleep(main_display_id()) != 0 }
 }
 
 fn parse_blockers(output: &str) -> Vec<String> {
@@ -67,6 +71,37 @@ pub fn sleep_display_now() -> Result<(), String> {
         } else {
             text
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Response {
+    Sleep,
+    Dim,
+    Blocked(Vec<String>),
+}
+
+pub fn respond_when_due(holders: &[String], ignore: &[String]) -> Response {
+    if holders.is_empty() {
+        return Response::Sleep;
+    }
+    let others: Vec<String> = holders
+        .iter()
+        .filter(|name| !ignore.contains(name))
+        .cloned()
+        .collect();
+    if others.is_empty() {
+        Response::Dim
+    } else {
+        Response::Blocked(others)
+    }
+}
+
+pub fn respond_manually(holders: &[String], ignore: &[String]) -> Response {
+    if holders.iter().any(|name| ignore.contains(name)) {
+        Response::Dim
+    } else {
+        Response::Sleep
     }
 }
 
@@ -183,6 +218,52 @@ mod tests {
     fn name_with_parentheses_is_kept() {
         let line = r#"   pid 9(Helper (Renderer)): [0x01] 00:00:01 PreventUserIdleDisplaySleep named: "x"  "#;
         assert_eq!(parse_blockers(&listing(&[line])), ["Helper (Renderer)"]);
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn due_with_no_holders_sleeps_the_display() {
+        assert_eq!(
+            respond_when_due(&[], &names(&["RustDesk"])),
+            Response::Sleep
+        );
+    }
+
+    #[test]
+    fn due_with_only_ignored_holders_dims() {
+        assert_eq!(
+            respond_when_due(&names(&["RustDesk"]), &names(&["RustDesk"])),
+            Response::Dim
+        );
+    }
+
+    #[test]
+    fn due_with_another_holder_is_blocked() {
+        assert_eq!(
+            respond_when_due(&names(&["RustDesk", "zoom.us"]), &names(&["RustDesk"])),
+            Response::Blocked(names(&["zoom.us"]))
+        );
+    }
+
+    #[test]
+    fn manual_dims_whenever_an_ignored_holder_is_active() {
+        let ignore = names(&["RustDesk"]);
+        assert_eq!(
+            respond_manually(&names(&["RustDesk"]), &ignore),
+            Response::Dim
+        );
+        assert_eq!(
+            respond_manually(&names(&["RustDesk", "zoom.us"]), &ignore),
+            Response::Dim
+        );
+        assert_eq!(
+            respond_manually(&names(&["zoom.us"]), &ignore),
+            Response::Sleep
+        );
+        assert_eq!(respond_manually(&[], &ignore), Response::Sleep);
     }
 
     const T: f64 = 300.0;

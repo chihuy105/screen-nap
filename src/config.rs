@@ -9,6 +9,8 @@ pub struct Config {
     pub enabled: bool,
     pub minutes: u32,
     pub ignore: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dimmed_from: Option<f32>,
 }
 
 impl Default for Config {
@@ -17,6 +19,7 @@ impl Default for Config {
             enabled: true,
             minutes: 5,
             ignore: vec!["RustDesk".into()],
+            dimmed_from: None,
         }
     }
 }
@@ -75,6 +78,7 @@ mod tests {
             enabled: false,
             minutes: 15,
             ignore: vec!["RustDesk".into(), "Zoom".into()],
+            dimmed_from: Some(0.6),
         };
         let json = serde_json::to_string_pretty(&config).unwrap();
         assert_eq!(parse(&json), config);

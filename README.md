@@ -1,14 +1,22 @@
 # Screen Nap
 
-A small macOS menu bar app that turns the display off after N minutes without keyboard or mouse input, even while RustDesk is holding the screen on.
+A small macOS menu bar app that turns the screen off after N minutes without keyboard or mouse input, even while RustDesk is holding the screen on.
 The Mac itself stays awake, so remote sessions keep running.
 
 ## Why
 
 RustDesk holds a display-sleep assertion during incoming sessions, so macOS never idles the screen off.
-Screen Nap watches the time since the last real keyboard or mouse input and runs `pmset displaysleepnow` once the threshold passes.
-It fires only when every app holding a display-sleep assertion is in the ignore list (default `["RustDesk"]`).
+Screen Nap watches the time since the last real keyboard or mouse input, local or remote, and acts once the threshold passes.
+It acts only when every app holding a display-sleep assertion is in the ignore list (default `["RustDesk"]`).
 A video, a call or any other app keeping the screen on is respected.
+
+- No app holds the screen: it runs `pmset displaysleepnow`.
+- Only ignored apps hold the screen (a remote session is active): it dims the built-in backlight to 0 instead.
+  A real display sleep during a remote session stops remote input and locks the Mac, while a dimmed screen keeps screen capture and input working.
+- The saved brightness is restored on the next input of any kind, local or remote, and on Quit.
+  It is also saved in the config file, so a crash or kill while dimmed is undone at the next start.
+  While dimmed, the brightness is set to 0 again if macOS raises it.
+
 It never changes `pmset` settings or the screen-lock setting and never uses `sudo`.
 
 ## Install
@@ -24,10 +32,10 @@ Open at login needs the installed binary at `~/.cargo/bin/screen-nap`, not a bui
 
 ## Menu
 
-- Status line: `Screen off after <n> min idle`, `Paused`, `Kept on by <apps>` or `Error: <message>`.
+- Status line: `Screen off after <n> min idle`, `Paused`, `Kept on by <apps>`, `Screen dimmed during remote session` or `Error: <message>`.
 - Enabled: pause or resume the watcher.
 - Turn screen off after: 1, 2, 5, 10, 15 or 30 minutes (default 5).
-- Turn screen off now: sleeps the display immediately, regardless of other apps.
+- Turn screen off now: dims the backlight when an ignored app holds the screen, otherwise sleeps the display.
 - Open at login: writes or removes `~/Library/LaunchAgents/com.chiphan.screen-nap.plist`.
 - Quit Screen Nap.
 
@@ -45,11 +53,14 @@ Open at login needs the installed binary at `~/.cargo/bin/screen-nap`, not a bui
 
 Missing or invalid fields fall back to these defaults.
 `ignore` lists the process names, as shown by `pmset -g assertions`, whose display-sleep assertions Screen Nap overrides.
+`dimmed_from` appears only while the backlight is dimmed and holds the brightness to restore.
 Edit the file while the app is not running, then start it again.
 
 ## Caveats
 
+- Dimming uses the private macOS DisplayServices API, which Apple can change without notice.
+  The panel is dark but not powered off.
+- If the display cannot change brightness, nothing is done during a remote session and the status shows `Error: cannot dim this display`.
 - The system `displaysleep` setting still applies when nothing holds the screen, so a lower system value wins.
-- If the Mac locks when the display sleeps, a remote RustDesk user lands on the lock screen after Screen Nap fires.
-- The remote view goes dark until the next remote input wakes the display.
+- When nothing holds the screen and the display really sleeps, a Mac set to lock on display sleep shows the lock screen.
 - Open at login takes effect at the next login.
