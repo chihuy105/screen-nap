@@ -2,6 +2,7 @@ mod backlight;
 mod config;
 mod icon;
 mod idle;
+mod lid;
 mod login;
 
 use backlight::{Dimmer, Step};
@@ -11,7 +12,7 @@ use std::fs::{self, File, TryLockError};
 use std::process::exit;
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
@@ -22,22 +23,29 @@ const TICK: Duration = Duration::from_secs(5);
 const DIM_TICK: Duration = Duration::from_secs(1);
 const CANNOT_DIM: &str = "cannot dim this display";
 const BLOCKER_TTL_SECS: f64 = 30.0;
+const BATTERY_TTL_SECS: f64 = 60.0;
+const LID_AWAKE_NOTICE: &str = "Stays awake with lid closed";
+const LID_REFUSED_NOTICE: &str = "Battery below 20%, lid sleep left on";
+const LID_AUTO_OFF_NOTICE: &str = "Lid sleep restored: battery below 20%";
 const PRESET_MINUTES: [u32; 6] = [1, 2, 5, 10, 15, 30];
 const ID_ENABLED: &str = "enabled";
 const ID_NOW: &str = "now";
 const ID_LOGIN: &str = "login";
+const ID_LID: &str = "lid";
 const ID_QUIT: &str = "quit";
 const ID_MINUTES_PREFIX: &str = "min:";
 
 enum UserEvent {
     Menu(MenuEvent),
     TrayClick,
+    LidDone(lid::Outcome),
 }
 
 struct Ui {
     status: MenuItem,
     enabled: CheckMenuItem,
     minutes: Vec<(u32, CheckMenuItem)>,
+    lid: CheckMenuItem,
     login: CheckMenuItem,
 }
 
@@ -51,6 +59,11 @@ struct App {
     blockers: Option<(f64, Vec<String>)>,
     kept_on: Vec<String>,
     error: Option<String>,
+    proxy: EventLoopProxy<UserEvent>,
+    battery: Option<(f64, lid::Battery)>,
+    lid_on: bool,
+    lid_busy: bool,
+    lid_notice: Option<String>,
 }
 
 fn minute_options(current: u32) -> Vec<u32> {
@@ -71,7 +84,7 @@ fn minutes_label(minutes: u32) -> String {
 }
 
 impl App {
-    fn new(config: Config) -> Result<Self, String> {
+    fn new(config: Config, proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
         let status = MenuItem::new("", false, None);
         let enabled = CheckMenuItem::with_id(ID_ENABLED, "Enabled", true, config.enabled, None);
         let minutes: Vec<(u32, CheckMenuItem)> = minute_options(config.minutes)
@@ -90,12 +103,15 @@ impl App {
         let now = MenuItem::with_id(ID_NOW, "Turn screen off now", true, None);
         let login =
             CheckMenuItem::with_id(ID_LOGIN, "Open at login", true, login::is_enabled(), None);
+        let lid_on = lid::sleep_disabled().unwrap_or(false);
+        let lid = CheckMenuItem::with_id(ID_LID, "Stay awake with lid closed", true, lid_on, None);
         let quit = MenuItem::with_id(ID_QUIT, "Quit Screen Nap", true, None);
         let separator = PredefinedMenuItem::separator();
 
         let menu = Menu::new();
-        let items: [&dyn IsMenuItem; 9] = [
-            &status, &separator, &enabled, &submenu, &now, &separator, &login, &separator, &quit,
+        let items: [&dyn IsMenuItem; 11] = [
+            &status, &separator, &enabled, &submenu, &now, &separator, &lid, &separator, &login,
+            &separator, &quit,
         ];
         menu.append_items(&items).map_err(|e| e.to_string())?;
 
@@ -116,6 +132,7 @@ impl App {
                 status,
                 enabled,
                 minutes,
+                lid,
                 login,
             },
             _tray: tray,
@@ -123,6 +140,11 @@ impl App {
             blockers: None,
             kept_on: Vec::new(),
             error: None,
+            proxy,
+            battery: None,
+            lid_on,
+            lid_busy: false,
+            lid_notice: None,
         };
         app.restore_saved();
         Ok(app)
@@ -131,12 +153,16 @@ impl App {
     fn refresh_status(&self) {
         let text = if let Some(error) = &self.error {
             format!("Error: {error}")
+        } else if let Some(notice) = &self.lid_notice {
+            notice.clone()
         } else if self.is_dimmed() {
             "Screen dimmed during remote session".to_string()
         } else if !self.config.enabled {
             "Paused".to_string()
         } else if !self.kept_on.is_empty() {
             format!("Kept on by {}", self.kept_on.join(", "))
+        } else if self.lid_on {
+            LID_AWAKE_NOTICE.to_string()
         } else {
             format!("Screen off after {} min idle", self.config.minutes)
         };
@@ -171,6 +197,7 @@ impl App {
         if !asleep {
             self.step_dim(now, idle);
         }
+        self.guard_lid(now);
         let threshold = f64::from(self.config.minutes) * 60.0;
         let tick = self
             .watcher
@@ -280,6 +307,7 @@ impl App {
                 self.persist();
             }
             ID_NOW => self.sleep_or_dim_now(),
+            ID_LID => self.toggle_lid(),
             ID_LOGIN => self.toggle_login(),
             _ => {
                 if let Some(minutes) = id
@@ -293,6 +321,93 @@ impl App {
                     self.persist();
                 }
             }
+        }
+    }
+
+    fn battery(&mut self, now: f64) -> Option<lid::Battery> {
+        let stale = self
+            .battery
+            .as_ref()
+            .is_none_or(|(at, _)| now - at >= BATTERY_TTL_SECS);
+        if stale && let Ok(battery) = lid::battery() {
+            self.battery = Some((now, battery));
+        }
+        self.battery.map(|(_, battery)| battery)
+    }
+
+    fn sync_lid(&mut self) {
+        match lid::sleep_disabled() {
+            Ok(on) => self.lid_on = on,
+            Err(e) => self.error = Some(e),
+        }
+        self.ui.lid.set_checked(self.lid_on);
+        self.refresh_status();
+    }
+
+    fn toggle_lid(&mut self) {
+        if self.lid_busy {
+            return;
+        }
+        let on = self.ui.lid.is_checked();
+        self.lid_notice = None;
+        if on {
+            match lid::battery() {
+                Ok(battery) if lid::may_turn_on(&battery) => {}
+                Ok(_) => {
+                    self.lid_notice = Some(LID_REFUSED_NOTICE.into());
+                    self.sync_lid();
+                    return;
+                }
+                Err(e) => {
+                    self.sync_lid();
+                    self.record(Err(e));
+                    return;
+                }
+            }
+        }
+        self.lid_busy = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(UserEvent::LidDone(lid::apply(on)));
+        });
+    }
+
+    fn on_lid_done(&mut self, outcome: lid::Outcome) {
+        self.lid_busy = false;
+        match outcome {
+            lid::Outcome::Done => self.record(Ok(())),
+            lid::Outcome::Cancelled => {}
+            lid::Outcome::Failed(e) => self.record(Err(e)),
+        }
+        self.sync_lid();
+    }
+
+    fn guard_lid(&mut self, now: f64) {
+        if self.lid_busy {
+            return;
+        }
+        let Some(battery) = self.battery(now).filter(lid::Battery::is_low) else {
+            return;
+        };
+        let Ok(on) = lid::sleep_disabled() else {
+            return;
+        };
+        if !lid::should_auto_off(on, &battery) {
+            return;
+        }
+        match lid::set(false) {
+            Ok(()) => {
+                self.lid_notice = Some(LID_AUTO_OFF_NOTICE.into());
+                self.sync_lid();
+            }
+            Err(e) => self.record(Err(e)),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.restore_before_quit();
+        if lid::sleep_disabled().unwrap_or(false) && lid::rule_allows() {
+            let _ = lid::set(false);
         }
     }
 
@@ -352,18 +467,21 @@ fn main() {
         }
     }));
 
+    let app_proxy = event_loop.create_proxy();
     let mut app: Option<App> = None;
     let mut next_tick = Instant::now() + TICK;
 
     event_loop.run(move |event, _, control_flow| {
         match event {
-            Event::NewEvents(StartCause::Init) => match App::new(config::load()) {
-                Ok(created) => app = Some(created),
-                Err(e) => {
-                    eprintln!("Screen Nap cannot start: {e}");
-                    exit(1);
+            Event::NewEvents(StartCause::Init) => {
+                match App::new(config::load(), app_proxy.clone()) {
+                    Ok(created) => app = Some(created),
+                    Err(e) => {
+                        eprintln!("Screen Nap cannot start: {e}");
+                        exit(1);
+                    }
                 }
-            },
+            }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if let Some(app) = app.as_mut() {
                     app.on_tick();
@@ -372,9 +490,6 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == ID_QUIT {
-                    if let Some(app) = app.as_mut() {
-                        app.restore_before_quit();
-                    }
                     *control_flow = ControlFlow::Exit;
                     return;
                 }
@@ -386,9 +501,23 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::TrayClick) => {
-                if let Some(app) = app.as_ref() {
+                if let Some(app) = app.as_mut() {
                     app.sync_login();
+                    if !app.lid_busy {
+                        app.sync_lid();
+                    }
                 }
+            }
+            Event::UserEvent(UserEvent::LidDone(outcome)) => {
+                if let Some(app) = app.as_mut() {
+                    app.on_lid_done(outcome);
+                }
+            }
+            Event::LoopDestroyed => {
+                if let Some(app) = app.as_mut() {
+                    app.shutdown();
+                }
+                return;
             }
             _ => {}
         }

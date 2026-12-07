@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::process::{Command, Output};
 
 pub const UNKNOWN_BLOCKER: &str = "unknown (pmset failed)";
 
@@ -57,21 +57,22 @@ pub fn display_blockers() -> Vec<String> {
     }
 }
 
-pub fn sleep_display_now() -> Result<(), String> {
-    let out = Command::new("pmset")
-        .arg("displaysleepnow")
-        .output()
-        .map_err(|e| e.to_string())?;
+pub fn run_checked(command: &mut Command) -> Result<Output, String> {
+    let out = command.output().map_err(|e| e.to_string())?;
     if out.status.success() {
-        Ok(())
+        Ok(out)
     } else {
         let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if text.is_empty() {
-            format!("pmset exited with {}", out.status)
+            format!("exited with {}", out.status)
         } else {
             text
         })
     }
+}
+
+pub fn sleep_display_now() -> Result<(), String> {
+    run_checked(Command::new("pmset").arg("displaysleepnow")).map(|_| ())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
