@@ -4,6 +4,8 @@ mod icon;
 mod idle;
 mod lid;
 mod login;
+mod osascript;
+mod screenlock;
 
 use backlight::{Dimmer, Step};
 use config::Config;
@@ -32,13 +34,15 @@ const ID_ENABLED: &str = "enabled";
 const ID_NOW: &str = "now";
 const ID_LOGIN: &str = "login";
 const ID_LID: &str = "lid";
+const ID_SCREENLOCK: &str = "screenlock";
 const ID_QUIT: &str = "quit";
 const ID_MINUTES_PREFIX: &str = "min:";
 
 enum UserEvent {
     Menu(MenuEvent),
     TrayClick,
-    LidDone(lid::Outcome),
+    LidDone(osascript::Outcome),
+    ScreenLockDone(osascript::Outcome),
 }
 
 struct Ui {
@@ -46,6 +50,7 @@ struct Ui {
     enabled: CheckMenuItem,
     minutes: Vec<(u32, CheckMenuItem)>,
     lid: CheckMenuItem,
+    screenlock: CheckMenuItem,
     login: CheckMenuItem,
 }
 
@@ -64,6 +69,8 @@ struct App {
     lid_on: bool,
     lid_busy: bool,
     lid_notice: Option<String>,
+    screenlock_on: bool,
+    screenlock_busy: bool,
 }
 
 fn minute_options(current: u32) -> Vec<u32> {
@@ -105,13 +112,31 @@ impl App {
             CheckMenuItem::with_id(ID_LOGIN, "Open at login", true, login::is_enabled(), None);
         let lid_on = lid::sleep_disabled().unwrap_or(false);
         let lid = CheckMenuItem::with_id(ID_LID, "Stay awake with lid closed", true, lid_on, None);
+        let screenlock_on = screenlock::status().unwrap_or(false);
+        let screenlock = CheckMenuItem::with_id(
+            ID_SCREENLOCK,
+            "Require password after screen turns off",
+            true,
+            screenlock_on,
+            None,
+        );
         let quit = MenuItem::with_id(ID_QUIT, "Quit Screen Nap", true, None);
         let separator = PredefinedMenuItem::separator();
 
         let menu = Menu::new();
-        let items: [&dyn IsMenuItem; 11] = [
-            &status, &separator, &enabled, &submenu, &now, &separator, &lid, &separator, &login,
-            &separator, &quit,
+        let items: [&dyn IsMenuItem; 12] = [
+            &status,
+            &separator,
+            &enabled,
+            &submenu,
+            &now,
+            &separator,
+            &lid,
+            &screenlock,
+            &separator,
+            &login,
+            &separator,
+            &quit,
         ];
         menu.append_items(&items).map_err(|e| e.to_string())?;
 
@@ -133,6 +158,7 @@ impl App {
                 enabled,
                 minutes,
                 lid,
+                screenlock,
                 login,
             },
             _tray: tray,
@@ -145,6 +171,8 @@ impl App {
             lid_on,
             lid_busy: false,
             lid_notice: None,
+            screenlock_on,
+            screenlock_busy: false,
         };
         app.restore_saved();
         Ok(app)
@@ -308,6 +336,7 @@ impl App {
             }
             ID_NOW => self.sleep_or_dim_now(),
             ID_LID => self.toggle_lid(),
+            ID_SCREENLOCK => self.toggle_screenlock(),
             ID_LOGIN => self.toggle_login(),
             _ => {
                 if let Some(minutes) = id
@@ -366,20 +395,52 @@ impl App {
             }
         }
         self.lid_busy = true;
+        self.spawn_job(move || UserEvent::LidDone(lid::apply(on)));
+    }
+
+    fn on_lid_done(&mut self, outcome: osascript::Outcome) {
+        self.lid_busy = false;
+        self.record_outcome(outcome);
+        self.sync_lid();
+    }
+
+    fn spawn_job(&self, job: impl FnOnce() -> UserEvent + Send + 'static) {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let _ = proxy.send_event(UserEvent::LidDone(lid::apply(on)));
+            let _ = proxy.send_event(job());
         });
     }
 
-    fn on_lid_done(&mut self, outcome: lid::Outcome) {
-        self.lid_busy = false;
+    fn record_outcome(&mut self, outcome: osascript::Outcome) {
         match outcome {
-            lid::Outcome::Done => self.record(Ok(())),
-            lid::Outcome::Cancelled => {}
-            lid::Outcome::Failed(e) => self.record(Err(e)),
+            osascript::Outcome::Done => self.record(Ok(())),
+            osascript::Outcome::Cancelled => {}
+            osascript::Outcome::Failed(e) => self.record(Err(e)),
         }
-        self.sync_lid();
+    }
+
+    fn sync_screenlock(&mut self) {
+        match screenlock::status() {
+            Ok(on) => self.screenlock_on = on,
+            Err(e) => self.error = Some(e),
+        }
+        self.ui.screenlock.set_checked(self.screenlock_on);
+        self.refresh_status();
+    }
+
+    fn toggle_screenlock(&mut self) {
+        if self.screenlock_busy {
+            return;
+        }
+        let on = self.ui.screenlock.is_checked();
+        self.screenlock_busy = true;
+        self.spawn_job(move || UserEvent::ScreenLockDone(screenlock::apply(on)));
+    }
+
+    fn on_screenlock_done(&mut self, outcome: osascript::Outcome) {
+        self.screenlock_busy = false;
+        self.record_outcome(outcome);
+        self.sync_screenlock();
     }
 
     fn guard_lid(&mut self, now: f64) {
@@ -506,11 +567,19 @@ fn main() {
                     if !app.lid_busy {
                         app.sync_lid();
                     }
+                    if !app.screenlock_busy {
+                        app.sync_screenlock();
+                    }
                 }
             }
             Event::UserEvent(UserEvent::LidDone(outcome)) => {
                 if let Some(app) = app.as_mut() {
                     app.on_lid_done(outcome);
+                }
+            }
+            Event::UserEvent(UserEvent::ScreenLockDone(outcome)) => {
+                if let Some(app) = app.as_mut() {
+                    app.on_screenlock_done(outcome);
                 }
             }
             Event::LoopDestroyed => {

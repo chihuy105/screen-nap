@@ -17,7 +17,7 @@ A video, a call or any other app keeping the screen on is respected.
   It is also saved in the config file, so a crash or kill while dimmed is undone at the next start.
   While dimmed, the brightness is set to 0 again if macOS raises it.
 
-It never changes the screen-lock setting.
+It changes the screen-lock setting only through the opt-in Require password item (see Screen lock).
 The only time it changes `pmset` settings or uses `sudo` is the opt-in lid toggle, which runs `sudo pmset -a disablesleep` through a one-time rule (see Lid).
 
 ## Install
@@ -38,6 +38,7 @@ Open at login needs the installed binary at `~/.cargo/bin/screen-nap`, not a bui
 - Turn screen off after: 1, 2, 5, 10, 15 or 30 minutes (default 5).
 - Turn screen off now: dims the backlight when an ignored app holds the screen, otherwise sleeps the display.
 - Stay awake with lid closed: see Lid.
+- Require password after screen turns off: see Screen lock.
 - Open at login: writes or removes `~/Library/LaunchAgents/com.chiphan.screen-nap.plist`.
 - Quit Screen Nap.
 
@@ -68,6 +69,22 @@ Safety:
 - A crash, kill or forced restart leaves it on until the app runs again and you turn it off, or you run `sudo pmset -a disablesleep 0`, which needs no password once the rule exists.
 - While it is on, the Apple menu Sleep and the power-button sleep are ignored.
 - A Mac running inside a closed bag can overheat, so do not carry it that way while this is on.
+
+## Screen lock
+
+The Require password after screen turns off item switches the macOS screen lock between immediate and off.
+The checkbox always reflects what `sysadminctl -screenLock status` reports.
+
+- Each time you click it, a dialog asks for your Mac login password.
+- The password is passed to `/usr/sbin/sysadminctl -screenLock immediate|off -password -` through stdin, never on the command line, because the command line is visible to every process through `ps`.
+- It is not logged, stored or written into any script.
+- Clearing it from memory is best effort: the buffers Screen Nap owns are zeroed before they are dropped, but copies made by macOS or by the child processes are out of its control.
+- Cancelling the dialog changes nothing.
+- If macOS does not accept the password, the status shows `Error: password not accepted`.
+- Turning it back on always sets `immediate`.
+
+Security note: with the lock off, anyone at the Mac can use it once the screen comes back.
+A remote RustDesk session is unaffected either way, because dimming never locks the Mac.
 
 ## Config
 

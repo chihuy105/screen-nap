@@ -1,4 +1,5 @@
 use crate::idle::run_checked;
+use crate::osascript::{self, Outcome, escape_applescript};
 use std::process::Command;
 
 pub const LOW_BATTERY_PERCENT: u8 = 20;
@@ -7,7 +8,6 @@ const PMSET: &str = "/usr/bin/pmset";
 const SUDO: &str = "/usr/bin/sudo";
 const SUDOERS_FILE: &str = "/etc/sudoers.d/screen-nap";
 const SUDOERS_TMP: &str = "/etc/sudoers.d/.screen-nap.tmp";
-const CANCELLED_MARKERS: [&str; 2] = ["(-128)", "User canceled"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Battery {
@@ -19,13 +19,6 @@ impl Battery {
     pub fn is_low(&self) -> bool {
         self.on_battery && self.percent < LOW_BATTERY_PERCENT
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    Done,
-    Cancelled,
-    Failed(String),
 }
 
 pub fn may_turn_on(battery: &Battery) -> bool {
@@ -91,10 +84,6 @@ fn sudoers_line(user: &str) -> Result<String, String> {
     ))
 }
 
-fn escape_applescript(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn setup_script(line: &str) -> String {
     let shell = format!(
         "umask 0337; printf '%s\\n' '{line}' > {SUDOERS_TMP} && /usr/sbin/visudo -cf {SUDOERS_TMP} && /bin/mv -f {SUDOERS_TMP} {SUDOERS_FILE} || {{ /bin/rm -f {SUDOERS_TMP}; exit 1; }}"
@@ -141,11 +130,7 @@ fn run_setup() -> Outcome {
         Ok(line) => line,
         Err(e) => return Outcome::Failed(e),
     };
-    match run_checked(Command::new("/usr/bin/osascript").args(["-e", &setup_script(&line)])) {
-        Ok(_) => Outcome::Done,
-        Err(e) if CANCELLED_MARKERS.iter().any(|marker| e.contains(marker)) => Outcome::Cancelled,
-        Err(e) => Outcome::Failed(e),
-    }
+    osascript::run(&setup_script(&line))
 }
 
 pub fn apply(on: bool) -> Outcome {
@@ -281,10 +266,5 @@ mod tests {
             script.contains("/bin/mv -f /etc/sudoers.d/.screen-nap.tmp /etc/sudoers.d/screen-nap")
         );
         assert!(script.contains("|| { /bin/rm -f /etc/sudoers.d/.screen-nap.tmp; exit 1; }"));
-    }
-
-    #[test]
-    fn applescript_escaping() {
-        assert_eq!(escape_applescript(r#"a\b"c"#), r#"a\\b\"c"#);
     }
 }
