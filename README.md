@@ -20,7 +20,22 @@ A video, a call or any other app keeping the screen on is respected.
 It changes the screen-lock setting only through the opt-in Require password item (see Screen lock).
 The only time it changes `pmset` settings or uses `sudo` is the opt-in lid toggle, which runs `sudo pmset -a disablesleep` through a one-time rule (see Lid).
 
-## Install
+## Download
+
+Apple Silicon (arm64) Macs can download `screen-nap-v0.1.0-macos-arm64.zip` from the Releases page at `https://github.com/chihuy105/screen-nap/releases`, while Intel Macs build from source (see Build from source).
+
+```sh
+unzip screen-nap-v0.1.0-macos-arm64.zip
+xattr -d com.apple.quarantine screen-nap
+mkdir -p ~/.cargo/bin
+mv screen-nap ~/.cargo/bin/
+~/.cargo/bin/screen-nap
+```
+
+The binary is unsigned, so `xattr -d com.apple.quarantine` clears the macOS download flag that otherwise blocks the first launch.
+`~/.cargo/bin/screen-nap` is the path Open at login expects, which is why the binary is moved there.
+
+## Build from source
 
 ```sh
 brew install rust
